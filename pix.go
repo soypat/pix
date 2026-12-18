@@ -94,6 +94,11 @@ const (
 	// ShapeHSVA8888 is HSV in OpenCV's 8-bit encoding (H as degrees/2 in 0..179, S and V in
 	// 0..255) followed by an alpha byte: the byte layout of [ShapeRGBA8888].
 	ShapeHSVA8888 // hsva8888
+	// ShapeNV12 is video as codecs have it: Height rows of 8-bit luma, a byte per pixel, and
+	// right after them, at the same Stride, Height/2 rows of chroma with a Cb and a Cr byte
+	// for every two pixels each way. Width and Height are even. It has two planes, so there is
+	// no [Buffer.Sub] of it. Dims do not tell its color matrix and range: who made it does.
+	ShapeNV12 // nv12
 )
 
 // String returns the shape's name.
@@ -119,6 +124,8 @@ func (sh Shape) String() string {
 		return "laba8888"
 	case ShapeHSVA8888:
 		return "hsva8888"
+	case ShapeNV12:
+		return "nv12"
 	}
 	return "undefined"
 }
@@ -146,7 +153,7 @@ func (sh Shape) BitsPerPixel() (bits int) {
 		bits = 2
 	case ShapeMonochrome:
 		bits = 1
-	case ShapeRGB444BE:
+	case ShapeRGB444BE, ShapeNV12: // NV12 on average, as pixels share chroma.
 		bits = 12
 	case ShapeRGB555:
 		bits = 15
@@ -169,7 +176,9 @@ func (d Dims) Validate() error {
 		return errors.New("empty image")
 	} else if pixbits < 1 {
 		return errors.New("bad pixel shape")
-	} else if (d.Width*pixbits+7)/8 > d.Stride {
+	} else if d.Shape == ShapeNV12 && (d.Width|d.Height)&1 != 0 {
+		return errors.New("odd dimensions of nv12 image")
+	} else if d.SizeRow() > d.Stride {
 		return errors.New("stride smaller than pixel row size")
 	}
 	return nil
@@ -184,10 +193,23 @@ func (d Dims) Size() int64 {
 	if d.Height == 0 || d.Width == 0 {
 		return 0
 	}
-	return int64(d.Height-1)*int64(d.Stride) + int64(d.SizeRow())
+	return int64(d.Rows()-1)*int64(d.Stride) + int64(d.SizeRow())
 }
 
+// Rows returns the number of rows in memory, Stride bytes apart: Height, and for [ShapeNV12]
+// those of chroma too.
+func (d Dims) Rows() int {
+	if d.Shape == ShapeNV12 {
+		return d.Height + d.Height/2
+	}
+	return d.Height
+}
+
+// SizeRow returns the bytes of a row, without those between it and the next.
 func (d Dims) SizeRow() int {
+	if d.Shape == ShapeNV12 {
+		return d.Width // Of either plane.
+	}
 	return (d.Width*d.Shape.BitsPerPixel() + 7) / 8
 }
 
@@ -254,7 +276,8 @@ func (b *Buffer) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
-// Row returns the bytes of the pixels of row y.
+// Row returns the bytes of the pixels of row y. Those of chroma of [ShapeNV12] are after the
+// Height rows of luma: see [Dims.Rows].
 func (b *Buffer) Row(y int) []byte {
 	off := y * b.dims.Stride
 	return b.data[off : off+b.dims.SizeRow()]
@@ -265,7 +288,7 @@ func (b *Buffer) Row(y int) []byte {
 func (b *Buffer) Sub(r image.Rectangle) (Buffer, error) {
 	bpp := b.dims.Shape.BytesPerPixel()
 	if bpp == 0 {
-		return Buffer{}, errors.New("sub-image of sub-byte pixel shape")
+		return Buffer{}, errors.New("sub-image of a shape without whole-byte pixels")
 	} else if r.Empty() || r.Min.X < 0 || r.Min.Y < 0 || r.Max.X > b.dims.Width || r.Max.Y > b.dims.Height {
 		return Buffer{}, errors.New("sub-image out of bounds")
 	}
@@ -293,12 +316,14 @@ func (b *Buffer) SameMemory(o *Buffer) bool {
 	bd, od := b.dims, o.dims
 	return len(b.data) > 0 && unsafe.SliceData(b.data) == unsafe.SliceData(o.data) &&
 		bd.Width == od.Width && bd.Height == od.Height && bd.Stride == od.Stride &&
-		bd.Shape.BitsPerPixel() == od.Shape.BitsPerPixel()
+		bd.Shape.BitsPerPixel() == od.Shape.BitsPerPixel() && (bd.Shape == ShapeNV12) == (od.Shape == ShapeNV12)
 }
 
 // DenseDims returns the dimensions of a w×h image of shape sh with no padding between rows.
 func DenseDims(w, h int, sh Shape) Dims {
-	return Dims{Width: w, Height: h, Shape: sh, Stride: (w*sh.BitsPerPixel() + 7) / 8}
+	d := Dims{Width: w, Height: h, Shape: sh}
+	d.Stride = d.SizeRow()
+	return d
 }
 
 func ImageRow(dst []byte, img Image, row int) (resultSized []byte, err error) {

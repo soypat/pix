@@ -48,3 +48,48 @@ func TestBufferOverlap(t *testing.T) {
 		}
 	}
 }
+
+func TestNV12(t *testing.T) {
+	d := DenseDims(6, 4, ShapeNV12)
+	if want := (Dims{Width: 6, Height: 4, Stride: 6, Shape: ShapeNV12}); d != want || d.Size() != 36 || d.Rows() != 6 || d.SizeRow() != 6 {
+		t.Fatalf("%+v of %d bytes in %d rows of %d", d, d.Size(), d.Rows(), d.SizeRow())
+	}
+	d.Stride = 8
+	data := make([]byte, d.Size())
+	for i := range data {
+		data[i] = byte(i)
+	}
+	if len(data) != 5*8+6 {
+		t.Fatalf("%d bytes", len(data))
+	}
+	b, err := MakeBuffer(d, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if luma, chroma := b.Row(3), b.Row(d.Height+1); luma[0] != 24 || chroma[0] != 40 || len(chroma) != 6 {
+		t.Errorf("rows %v and %v", luma, chroma)
+	}
+	if _, err := MakeBuffer(d, data[:len(data)-1]); err == nil {
+		t.Error("made of too few bytes")
+	}
+	if _, err := b.Sub(image.Rect(0, 0, 2, 2)); err == nil {
+		t.Error("a view of two planes")
+	}
+	// Pixels of as many bits that are laid out otherwise.
+	o, err := MakeBuffer(Dims{Width: 4, Height: 4, Stride: 8, Shape: ShapeRGB444BE}, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := MakeBuffer(Dims{Width: 4, Height: 4, Stride: 8, Shape: ShapeNV12}, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.SameMemory(&o) || !p.SameMemory(&p) {
+		t.Error("the same memory as rgb444, or not as itself")
+	}
+	for _, d := range []Dims{{Width: 5, Height: 4, Stride: 8, Shape: ShapeNV12}, {Width: 6, Height: 3, Stride: 8, Shape: ShapeNV12}, {Width: 6, Height: 4, Stride: 5, Shape: ShapeNV12}} {
+		if d.Validate() == nil {
+			t.Errorf("%+v is valid", d)
+		}
+	}
+}
